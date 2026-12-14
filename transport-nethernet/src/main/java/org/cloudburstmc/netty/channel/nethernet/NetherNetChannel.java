@@ -23,6 +23,7 @@ import org.cloudburstmc.netty.channel.TransportDisconnectReason;
 import org.cloudburstmc.netty.channel.nethernet.signaling.IceServerInfo;
 import org.cloudburstmc.netty.channel.nethernet.config.DefaultNetherChannelConfig;
 import org.cloudburstmc.netty.util.nethernet.IceProxyProtocol;
+import org.cloudburstmc.netty.util.nethernet.EndpointAddress;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.channel.AbstractChannel;
@@ -117,6 +118,8 @@ public abstract class NetherNetChannel extends AbstractChannel implements Transp
     protected volatile SourcedAddress signaledAddress;
     /** See {@link #mediaAddress()}. */
     private volatile SourcedAddress mediaAddress = SourcedAddress.unknown();
+    /** Where the peer says it is behind the TURN relay {@link #mediaAddress()} names, or null. */
+    private volatile @Nullable InetSocketAddress claimedOrigin;
     /** The PROXY protocol relays on the ICE port, which every peer there comes through, or null when none are set. */
     protected volatile @Nullable IceProxyProtocol iceRelays;
     /** See {@link NetherChannelOption#NETHER_SERVER_PREFER_PROXIED_ADDRESS}. */
@@ -335,12 +338,35 @@ public abstract class NetherNetChannel extends AbstractChannel implements Transp
         InetSocketAddress via = relayOf(remote);
         AddressSource source = isRelay(path) ? AddressSource.TURN
                 : via != null ? AddressSource.ICE_PROXY_PROTOCOL : AddressSource.ICE;
+        if (source == AddressSource.TURN) {
+            this.claimedOrigin = claimedOrigin(remote);
+        }
         this.mediaAddress = new SourcedAddress(remote, source, via);
         // A network id names the peer rather than a place, so it stays
         if (this.remoteAddress instanceof InetSocketAddress) {
             this.remoteAddress = reportedAddress().address();
         }
+        if (source == AddressSource.TURN) {
+            SourcedAddress reported = reportedAddress();
+            log.info("NetherNet peer reached through its TURN relay, reporting {}",
+                    reported == this.signaledAddress ? "the signaling address"
+                            : reported.address().equals(remote) ? "the relay" : "the address its relay names");
+        }
         return path;
+    }
+
+    /** Where the peer's candidates say it is behind {@code relay}, or null when they say nothing usable. */
+    private @Nullable InetSocketAddress claimedOrigin(InetSocketAddress relay) {
+        RemoteCandidates candidates = this.remoteCandidates;
+        if (candidates == null) {
+            return null;
+        }
+        try {
+            return candidates.claimedOrigin(relay);
+        } catch (RuntimeException e) {
+            log.debug("Could not read where the peer behind {} is: {}", relay, e.toString());
+            return null;
+        }
     }
 
     /** The PROXY protocol relay that brought the peer, or null when none did or the lookup failed. */
@@ -389,16 +415,36 @@ public abstract class NetherNetChannel extends AbstractChannel implements Transp
      * keeps that as its remote address, and this says where the peer turned out to be.
      */
     public SourcedAddress reportedAddress() {
-        return reported(this.signaledAddress, this.mediaAddress, this.preferProxiedAddress);
+        return reported(this.signaledAddress, this.mediaAddress, this.preferProxiedAddress, this.claimedOrigin);
     }
 
     /** See {@link #remoteAddress()}. */
     static SourcedAddress reported(SourcedAddress signaled, SourcedAddress media, boolean preferProxied) {
+        return reported(signaled, media, preferProxied, null);
+    }
+
+    /**
+     * See {@link #remoteAddress()}.
+     *
+     * @param claimed Where the peer says it is behind a TURN relay, or null
+     */
+    static SourcedAddress reported(SourcedAddress signaled, SourcedAddress media, boolean preferProxied,
+                                   @Nullable InetSocketAddress claimed) {
         if (media.source() == AddressSource.UNKNOWN || (preferProxied && proxied(signaled))) {
             return signaled;
         }
         // A TURN server only stands in for the peer, but only the peer says it is one
-        return media.source() == AddressSource.TURN && unforged(signaled) ? signaled : media;
+        if (media.source() == AddressSource.TURN) {
+            if (unforged(signaled)) {
+                return signaled;
+            }
+            // Many peers share one relay, so where the peer says the relay found it names the peer better. It is the
+            // peer's claim, as the relay's type is
+            if (claimed != null) {
+                return new SourcedAddress(claimed, AddressSource.TURN, media.address());
+            }
+        }
+        return media;
     }
 
     private static boolean proxied(SourcedAddress signaled) {
@@ -410,6 +456,13 @@ public abstract class NetherNetChannel extends AbstractChannel implements Transp
     private static boolean unforged(SourcedAddress signaled) {
         InetAddress known = signaled.address().getAddress();
         if (known == null || known.isAnyLocalAddress()) {
+            return false;
+        }
+        // A signaling connection from this host's own network is something relaying the offer, such as a friends
+        // list broadcaster reaching the server through a container bridge, so it says nothing about the peer
+        EndpointAddress.Scope scope = EndpointAddress.scope(known);
+        if (signaled.source() == AddressSource.SIGNALING
+                && (scope == EndpointAddress.Scope.PRIVATE || scope == EndpointAddress.Scope.LOOPBACK)) {
             return false;
         }
         return switch (signaled.source()) {

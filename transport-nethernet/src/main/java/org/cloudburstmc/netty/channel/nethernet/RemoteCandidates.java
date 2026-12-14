@@ -18,11 +18,16 @@ package org.cloudburstmc.netty.channel.nethernet;
 
 import io.netty.util.internal.logging.InternalLogger;
 import io.netty.util.internal.logging.InternalLoggerFactory;
+import org.cloudburstmc.netty.util.nethernet.EndpointAddress;
 import org.cloudburstmc.netty.util.nethernet.SdpUtil;
+import org.jspecify.annotations.Nullable;
 import tel.schich.libdatachannel.PeerConnection;
 import tel.schich.libdatachannel.SessionDescriptionType;
 
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.UnknownHostException;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -42,6 +47,13 @@ final class RemoteCandidates {
     private final AtomicInteger trickled = new AtomicInteger();
     /** Kept whether applied or not, as one arriving through a PROXY protocol relay is only ever peer reflexive. */
     private final Set<InetSocketAddress> relays = ConcurrentHashMap.newKeySet();
+    /**
+     * The public address each TURN relay names as its related address, which is where the TURN server saw the
+     * peer when it allocated the relay. The peer's own claim, like the relay's type.
+     */
+    private final Map<InetSocketAddress, InetSocketAddress> relayOrigins = new ConcurrentHashMap<>();
+    /** The first public address the peer named as server reflexive. The peer's own claim too. */
+    private volatile @Nullable InetSocketAddress reflexive;
 
     private RemoteCandidates(PeerConnection peer, String connectionId, boolean ipOnly, int limit) {
         this.peer = peer;
@@ -101,10 +113,55 @@ final class RemoteCandidates {
         return this.relays.contains(endpoint);
     }
 
+    /**
+     * Where the peer says it is when it reaches this side through {@code relay}: the relay's public related
+     * address, else the first public server reflexive address it named, else null.
+     */
+    @Nullable InetSocketAddress claimedOrigin(@Nullable InetSocketAddress relay) {
+        InetSocketAddress origin = relay == null ? null : this.relayOrigins.get(relay);
+        return origin != null ? origin : this.reflexive;
+    }
+
     private void noteRelay(String candidate) {
         InetSocketAddress relay = SdpUtil.relayEndpoint(candidate);
         if (relay != null && this.relays.size() < MAX_CANDIDATES) {
             this.relays.add(relay);
+        }
+        noteOrigin(candidate, relay);
+    }
+
+    private void noteOrigin(String candidate, @Nullable InetSocketAddress relay) {
+        boolean line = candidate.startsWith("a=candidate:") || candidate.startsWith("candidate:");
+        String[] parts = candidate.trim().split(" ");
+        if (!line || parts.length < 8 || !"typ".equals(parts[6])) {
+            return;
+        }
+        if (relay != null) {
+            for (int i = 8; i + 3 < parts.length; i += 2) {
+                if ("raddr".equals(parts[i]) && "rport".equals(parts[i + 2])) {
+                    InetSocketAddress origin = publicEndpoint(parts[i + 1], parts[i + 3]);
+                    if (origin != null && this.relayOrigins.size() < MAX_CANDIDATES) {
+                        this.relayOrigins.putIfAbsent(relay, origin);
+                    }
+                    return;
+                }
+            }
+        } else if (this.reflexive == null && "srflx".equals(parts[7])) {
+            this.reflexive = publicEndpoint(parts[4], parts[5]);
+        }
+    }
+
+    /** An IP literal and port that are globally reachable, or null. Never a name, so nothing is looked up. */
+    private static @Nullable InetSocketAddress publicEndpoint(String address, String port) {
+        try {
+            InetAddress ip = EndpointAddress.parse(address);
+            int number = Integer.parseInt(port);
+            if (number < 0 || number > 65535 || EndpointAddress.scope(ip) != EndpointAddress.Scope.PUBLIC) {
+                return null;
+            }
+            return new InetSocketAddress(ip, number);
+        } catch (NumberFormatException | UnknownHostException notAnEndpoint) {
+            return null;
         }
     }
 
